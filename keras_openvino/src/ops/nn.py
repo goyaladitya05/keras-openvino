@@ -716,52 +716,35 @@ def conv_transpose(
     # to OpenVINO format (C_in, C_out, *kernel)
     kernel = _adjust_kernel(kernel, num_spatial_dims)
 
-    # inputs: (N, C_in, *spatial), kernel: (C_in, C_out, *kernel_size)
-    input_pshape = inputs.get_partial_shape()
-    kernel_pshape = kernel.get_partial_shape()
-
-    spatial_output_shape = []
-    all_static = True
+    # Explicit pads, as the input size can be unknown.
+    pads_begin, pads_end, extra = [], [], []
     for i in range(num_spatial_dims):
-        in_dim = input_pshape[2 + i]
-        k_dim = kernel_pshape[2 + i]
-        s = strides[i]
-        d = dilation_rate[i]
-        op_i = (
-            output_padding
-            if output_padding is None or isinstance(output_padding, int)
-            else output_padding[i]
+        kernel_size = kernel.get_partial_shape()[2 + i].get_length()
+        output_size = _get_output_shape_given_tf_padding(
+            input_size=1,
+            kernel_size=kernel_size,
+            strides=strides[i],
+            padding=padding,
+            output_padding=(
+                output_padding
+                if output_padding is None or isinstance(output_padding, int)
+                else output_padding[i]
+            ),
+            dilation_rate=dilation_rate[i],
         )
-        if in_dim.is_static and k_dim.is_static:
-            out_dim = _get_output_shape_given_tf_padding(
-                input_size=in_dim.get_length(),
-                kernel_size=k_dim.get_length(),
-                strides=s,
-                padding=padding,
-                output_padding=op_i,
-                dilation_rate=d,
-            )
-            spatial_output_shape.append(out_dim)
-        else:
-            all_static = False
-            break
-
-    pad_mode = "SAME_LOWER" if padding.lower() == "same" else "VALID"
-
-    if all_static:
-        output_shape_node = ov_opset.constant(
-            spatial_output_shape, Type.i64
-        ).output(0)
-    else:
-        output_shape_node = None
+        total = dilation_rate[i] * (kernel_size - 1) + 1 - output_size
+        pads_begin.append(max(total, 0) // 2)
+        pads_end.append(max(total - pads_begin[-1], 0))
+        extra.append(max(-total, 0))
 
     conv_t = ov_opset.convolution_backprop_data(
         inputs,
         kernel,
         strides=strides,
-        output_shape=output_shape_node,
+        pads_begin=pads_begin,
+        pads_end=pads_end,
         dilations=dilation_rate,
-        auto_pad=pad_mode,
+        output_padding=extra,
     )
     result = _adjust_outputs(conv_t.output(0), num_spatial_dims, data_format)
     return OpenVINOKerasTensor(result)
